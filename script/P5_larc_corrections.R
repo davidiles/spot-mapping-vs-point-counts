@@ -39,6 +39,10 @@
 
 library(tidyverse)
 library(napops)
+library(mvtnorm)
+library(terra)
+
+lapply(list.files("R", full.names = TRUE), source, echo = FALSE)
 
 # ------------------------------------------------------------------------------
 # Paths
@@ -47,11 +51,13 @@ library(napops)
 # Analysis folder inside the project (here::here() starts from the folder
 # holding Spot_Mapping_vs_Point_Counts.Rproj)
 ANALYSIS_DIR <- here::here()
+LARC_DIR = file.path("G:/Shared drives/BAM_RshProjs/Methodology/Detectability/QPADModelFits/qpad_fits", c("Other", "Typicaldawnspecies", "Waterbirds"))
+DAT_DIR = "G:/Shared drives/BAM_RshProjs/Methodology/Detectability/QPADModelFits/data"
 
 P1_PATH  <- file.path(ANALYSIS_DIR, "output", "P1_cbbc_prepared.rds")
 P2_PATH  <- file.path(ANALYSIS_DIR, "output", "P2_bam_matched.rds")
 OUT_DIR  <- file.path(ANALYSIS_DIR, "output")
-OUT_PATH <- file.path(OUT_DIR, "P3_napops_corrections.rds")
+OUT_PATH <- file.path(OUT_DIR, "P5_larc_corrections.rds")
 
 # ------------------------------------------------------------------------------
 # Constants
@@ -71,7 +77,8 @@ AVAIL_MODEL    <- "best"           # removal model with lowest AIC (uses od and 
 # Distance (EDR) model
 EDR_MODEL     <- 1                 # intercept-only (see header)
 EDR_QUANTILES <- c(0.025, 0.975)
-EDR_SAMPLES   <- 1000              # bootstrap draws for the EDR CI
+
+BOOT_SAMPLES   <- 30              # bootstrap draws for LARC offsets
 
 # ------------------------------------------------------------------------------
 # Helper functions
@@ -123,7 +130,20 @@ cat("NA-POPS results release:", napops_data_date, "\n")
 
 # Survey attributes that determine detectability (BAM duration is in seconds)
 survey_design <- p2$site_survey |>
-  distinct(survey_id, doy, tssr, duration, distance)
+  distinct(survey_id, date_time, longitude, latitude, doy, tssr, duration, distance)
+
+#Extract covariates for LARC models
+DEG_CRS = "EPSG:4326" # WSG84 lat/lon
+
+timeofday_cov = cov_tod_bin("timeofday")
+closed_cov = cov_dynamic_raster(cov_name = "open_closed", raster_dir = file.path(DAT_DIR, "scanfi_biomass_agg"), method = "nearest")
+road_cov = cov_static_raster(cov_name = "near_road", raster_path = file.path(DAT_DIR, "all_roads_buffered.tif"), na_in_domain = TRUE)
+
+survey_design = survey_design %>%
+  mutate(timeofday = timeofday_cov$get(longitude, latitude, date_time, crs_in = DEG_CRS),
+         timeofyear = doy - 152,
+         near_road = road_cov$get(longitude, latitude, date_time, crs_in = DEG_CRS),
+         biomass = closed_cov$get(longitude, latitude, date_time, crs_in = DEG_CRS) / 200)
 
 # ==============================================================================
 # 2. Species compared at matched sites
@@ -175,20 +195,20 @@ napops_species <- species_candidates |> filter(in_napops) |> pull(species)
 # support. Warnings about covariates outside the training range are suppressed
 # here and recorded instead as the share of surveys outside it.
 corrections <- map(.x = napops_species, .progress = TRUE, .f = function(sp) {
-
+  
   # --- Availability ---
   p <- napops::avail(species = sp, model = AVAIL_MODEL, od = survey_design$doy, tssr = survey_design$tssr,
                      time = survey_design$duration / 60, pairwise = TRUE) |>
     suppressWarnings()
-
+  
   # --- EDR and its 95% CI (sampling uncertainty within this NA-POPS release only) ---
   edr <- try_napops(expr = napops::edr(species = sp, model = EDR_MODEL, road = 0, forest = 0,
                                        quantiles = EDR_QUANTILES, samples = EDR_SAMPLES),
                     sp = sp, what = "EDR")
-
+  
   # --- Training ranges ---
   rem_train <- napops::covariates_removal(species = sp)
-
+  
   list(
     survey = tibble(survey_id = survey_design$survey_id, species = sp,
                     p = as.numeric(p[[3]])),     # columns: TSSR, OD, p
@@ -225,20 +245,63 @@ survey_species <- expand_grid(survey_id = survey_design$survey_id, species = bam
   mutate(count = coalesce(count, 0)) |>
   select(-flag_err_count) |>
   left_join(y = survey_p, by = c("survey_id", "species")) |>
-  left_join(y = select(species_corr, species, edr_m), by = "species") |>
-  mutate(area_km2 = effective_area_km2(p = p, edr_m = edr_m, dist_m = distance))
+  left_join(y = select(species_corr, species, edr_m), by = "species") %>%
+  # for calculating LARC offsets
+  mutate(duration_min = duration / 60,
+         distance_km = pmin(1, distance / 1000)) %>%
+  arrange(species) # so each block of the data.frame refers to a single species
+
+# Conversion factor from LARC offsets to effective area in km^2. Note that models are in units of birds/ha hence the need for conversion.
+OFFSET_CONVERSION_FACTOR = 1 / 100 # converts from ha to km^2
+
+# Add offsets (formatted as effective area in km2)
+all_larc_areas = lapply(unique(survey_species$species), function(sp) {
+  
+  message("beginning ", sp)
+  
+  # calculate offset
+  this_species = survey_species[survey_species$species == sp, ]
+  
+  # read in LARC fit and extract parameter information. Change species name if necessary
+  sp_larc = sp
+  if (sp == "HOWR") sp_larc = "NHWR"
+  this_fit_filepath = search_for_file(LARC_DIR, paste0(sp_larc, ".rds"))[1] # it shouldn't return more than one result, but if it does, take the first one
+  this_fit = readRDS(this_fit_filepath)$full
+  
+  this_lambda_par_names = paste0("log_lambda_", colnames(this_fit$dat$lambda_covs))
+  this_alpha_par_names = paste0("log_alpha_", colnames(this_fit$dat$alpha_covs))
+  
+  this_r_pars_mat = rmvnorm(BOOT_SAMPLES, this_fit$fit$par, get_cov_matrix(this_fit)) 
+  this_r_pars = this_r_pars_mat %>%
+    as.data.frame %>%
+    set_names(c(this_lambda_par_names, this_alpha_par_names))
+  
+  offsets_raw = get_offset_boot_mat(this_species,
+                                    this_r_pars,
+                                    include_road = TRUE,
+                                    tod_to_keep = c("nauticaldawn", "sunrise", "morning", "day", "sunset", "nauticaldusk", "night"))
+  
+  exp(offsets_raw$mean_log_offset) * OFFSET_CONVERSION_FACTOR
+  
+})
+
+# should line up with the dataframe order as it's been done
+survey_species$area_km2_larc = do.call(c, all_larc_areas)
+
+# remove unnecessary columns
+survey_species = survey_species %>%
+  dplyr::select(survey_id,
+                species,
+                area_km2_larc)
 
 # Species summary of the corrections as applied to the retained surveys
 applied <- survey_species |>
   filter(species %in% napops_species) |>
   group_by(species) |>
-  summarise(p_median        = median(p),
-            p_q10           = quantile(p, 0.10),
-            p_q90           = quantile(p, 0.90),
-            area_median_km2 = median(area_km2, na.rm = TRUE),
-            area_q10_km2    = quantile(area_km2, 0.10, na.rm = TRUE),
-            area_q90_km2    = quantile(area_km2, 0.90, na.rm = TRUE),
-            .groups         = "drop")
+  summarise(area_median_km2_larc = median(area_km2_larc, na.rm = TRUE),
+            area_q10_km2_larc    = quantile(area_km2_larc, 0.10, na.rm = TRUE),
+            area_q90_km2_larc    = quantile(area_km2_larc, 0.90, na.rm = TRUE),
+            .groups              = "drop")
 
 species_corrections <- species_corr |>
   left_join(y = applied, by = "species") |>
@@ -252,12 +315,7 @@ out <- list(species_candidates = species_candidates, survey_species = survey_spe
             species_corrections = species_corrections)
 attr(out, "settings") <- list(
   min_sites_cbbc        = MIN_SITES_CBBC,
-  avail_model           = AVAIL_MODEL,
-  edr_model             = EDR_MODEL,
-  edr_quantiles         = EDR_QUANTILES,
-  edr_samples           = EDR_SAMPLES,
-  napops_version        = as.character(packageVersion("napops")),
-  napops_data_date      = napops_data_date,
+  boot_samples          = BOOT_SAMPLES,
   created               = Sys.time()
 )
 

@@ -44,6 +44,7 @@ P1_PATH <- file.path(OUTPUT_DIR, "P1_cbbc_prepared.rds")
 P2_PATH <- file.path(OUTPUT_DIR, "P2_bam_matched.rds")
 P3_PATH <- file.path(OUTPUT_DIR, "P3_napops_corrections.rds")
 P4_PATH <- file.path(OUTPUT_DIR, "P4_pif_corrections.rds")
+P5_PATH = file.path(OUTPUT_DIR, "P5_larc_corrections.rds")
 
 # ---- Map ----
 BCR_PATH <- "C:/Users/IlesD/OneDrive - EC-EC/Iles/Data/BCR_2026/bcr_2026g.gpkg"   # base map; skipped if absent
@@ -78,9 +79,10 @@ CLASS_SHAPES  <- c(Comparable = 17, `Non-comparable` = 16)
 CORRECTION_SETS <- c(`NA-POPS`                        = "area_km2",
                      `PIF`                            = "area_pif_km2",
                      `PIF time of day + NA-POPS EDR`  = "area_tod_edr_km2",
-                     `NA-POPS availability + PIF MDD` = "area_p_mdd_km2")
-CORRECTION_COLOURS <- c(`NA-POPS` = "#0072B2", PIF = "#D55E00")   # Okabe-Ito blue / vermillion
-CORRECTION_SHAPES  <- c(`NA-POPS` = 16, PIF = 17)
+                     `NA-POPS availability + PIF MDD` = "area_p_mdd_km2",
+                     `LARC`                           = "area_km2_larc")
+CORRECTION_COLOURS <- c(`NA-POPS` = "#0072B2", PIF = "#D55E00", LARC = "#880088")   # Okabe-Ito blue / vermillion
+CORRECTION_SHAPES  <- c(`NA-POPS` = 16, PIF = 17, LARC = 18)
 ```
 
 ```{r load, include = FALSE, calc = TRUE}
@@ -92,6 +94,7 @@ p1 <- readRDS(file = P1_PATH); s1 <- attr(x = p1, which = "settings")
 p2 <- readRDS(file = P2_PATH); s2 <- attr(x = p2, which = "settings")
 p3 <- readRDS(file = P3_PATH); s3 <- attr(x = p3, which = "settings")
 p4 <- readRDS(file = P4_PATH); s4 <- attr(x = p4, which = "settings")
+p5 <- readRDS(file = P5_PATH); s5 <- attr(x = p5, which = "settings")
 
 set.seed(SEED)
 ```
@@ -789,7 +792,8 @@ fit_4c <- lm(formula = log(community_ratio) ~ log(visits_mean) + log(plot_ha) + 
 # grids), restricted to species with PIF values, with the alternative
 # effective areas from P4
 pif_survey_data <- survey_data |>
-  inner_join(y = p4$survey_species, by = c("survey_id", "species"))
+  inner_join(y = p4$survey_species, by = c("survey_id", "species")) %>%
+  inner_join(y = p5$survey_species, by = c("survey_id", "species"))
 
 n_pif_species <- n_distinct(pif_survey_data$species)
 
@@ -952,7 +956,7 @@ All results below use **`r n_matched` final CBBC locations**, after excluding CB
 
 ```{r summary-figure, fig.cap = "Plot-averaged density ratio (NA-POPS- or PIF-corrected point-count density / CBBC territory density) by comparable species, sorted by the NA-POPS ratio. Each line joins one species' two ratios. A ratio of 1 means agreement between point counts (corrected for detectability with either NA-POPS or PIF) and CBBC.", fig.height = fig_height(length(species_order))}
 pif_density_ratio |>
-  filter(species %in% species_order, correction %in% c("NA-POPS", "PIF")) |>
+  filter(species %in% species_order, correction %in% c("NA-POPS", "PIF", "LARC")) |>
   mutate(species = factor(species, levels = species_order)) |>
   ggplot(mapping = aes(x = ratio, y = species)) +
   ref_vlines() +
